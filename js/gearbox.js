@@ -152,6 +152,77 @@ class Sim {
 }
 
 // ---------- Geometrie-Helfer ----------
+const EDGE = 0.045; // Standard-Kantenradius
+
+// Ecken eines geschlossenen 2D-Polygons verrunden. Punkte mit eigenem .r überschreiben den Radius (0 = scharf).
+function roundPoly(pts, r, seg = 4) {
+  const out = [], n = pts.length;
+  for (let i = 0; i < n; i++) {
+    const p = pts[i], u = pts[(i + n - 1) % n].clone().sub(p), v = pts[(i + 1) % n].clone().sub(p);
+    const lu = u.length(), lv = v.length(), rad = p.r ?? r;
+    if (lu < 1e-6) continue;
+    const turn = Math.PI - Math.acos(THREE.MathUtils.clamp(u.dot(v) / (lu * lv), -1, 1));
+    if (!rad || turn < 0.35) { out.push(p.clone()); continue; }
+    const t = Math.min(rad * Math.tan(turn / 2), 0.45 * lu, 0.45 * lv);
+    const a = u.multiplyScalar(t / lu).add(p), b = v.multiplyScalar(t / lv).add(p);
+    const w = Math.cos(turn / 2); // rationale Bézierkurve = exakter Kreisbogen
+    for (let k = 0; k <= seg; k++) {
+      const q = k / seg, c0 = (1 - q) * (1 - q), c1 = 2 * w * q * (1 - q), c2 = q * q, d = c0 + c1 + c2;
+      out.push(new THREE.Vector2((c0 * a.x + c1 * p.x + c2 * b.x) / d, (c0 * a.y + c1 * p.y + c2 * b.y) / d));
+    }
+  }
+  return out;
+}
+// Flächengewichtete Normalen: Rundungen laufen weich aus, ebene Flächen bleiben eben, Knicke > 40° bleiben Kanten.
+// capZ: Stirnflächen (Normale in z) behalten exakt ihre eigene Normale.
+function smoothNormals(geo, capZ = false) {
+  const src = (geo.index ? geo.toNonIndexed() : geo).attributes.position.array;
+  const CAP = 1e3, pos = [], fn = [], fw = [], at = new Map(), keys = [];
+  const a = new THREE.Vector3(), b = new THREE.Vector3(), c = new THREE.Vector3();
+  const key = (p) => `${Math.round(p.x * 1e4)},${Math.round(p.y * 1e4)},${Math.round(p.z * 1e4)}`;
+  for (let i = 0; i < src.length; i += 9) {
+    a.fromArray(src, i); b.fromArray(src, i + 3); c.fromArray(src, i + 6);
+    const n = b.clone().sub(a).cross(c.clone().sub(a)), area = n.length();
+    if (area < 1e-9) continue;
+    n.divideScalar(area);
+    const f = fn.length;
+    fn.push(n); fw.push(capZ && Math.abs(n.z) > 0.9999 ? CAP : area);
+    for (const p of [a, b, c]) {
+      pos.push(p.x, p.y, p.z);
+      const k = key(p); keys.push(k);
+      if (at.has(k)) at.get(k).push(f); else at.set(k, [f]);
+    }
+  }
+  const nor = [], sum = new THREE.Vector3(), lim = Math.cos((40 * Math.PI) / 180);
+  for (let i = 0; i < keys.length; i++) {
+    const f = (i / 3) | 0, n = fn[f];
+    if (fw[f] === CAP) { nor.push(n.x, n.y, n.z); continue; }
+    sum.set(0, 0, 0);
+    for (const g of at.get(keys[i])) if (fn[g].dot(n) > lim) sum.addScaledVector(fn[g], fw[g]);
+    sum.normalize(); nor.push(sum.x, sum.y, sum.z);
+  }
+  const out = new THREE.BufferGeometry();
+  out.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  out.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
+  return out;
+}
+// Extrusion mit verrundeten Stirnkanten; Außenmaße bleiben erhalten, Mitte liegt bei z = 0
+// fix(x, y, z) => [x, y, z]: einzelne Kanten nachträglich wieder scharf ziehen (für bündige Anschlüsse)
+function extrudeRound(shape, width, r = EDGE, fix = null) {
+  const g = new THREE.ExtrudeGeometry(shape, {
+    depth: width - 2 * r, bevelEnabled: true, bevelThickness: r, bevelSize: r, bevelOffset: -r, bevelSegments: 3,
+  });
+  g.translate(0, 0, -(width - 2 * r) / 2);
+  if (fix) {
+    const p = g.attributes.position;
+    for (let i = 0; i < p.count; i++) p.setXYZ(i, ...fix(p.getX(i), p.getY(i), p.getZ(i)));
+  }
+  return smoothNormals(g, true);
+}
+function boxGeo(w, h, d, r = EDGE) {
+  const q = [[-w, -h], [w, -h], [w, h], [-w, h]].map(([x, y]) => new THREE.Vector2(x / 2, y / 2));
+  return extrudeRound(new THREE.Shape(roundPoly(q, r)), d, r);
+}
 function toothPts(rRoot, rTip, z, phase = 0, skip = null) {
   const pts = [], p = (2 * Math.PI) / z;
   const P = (r, a) => new THREE.Vector2(r * Math.cos(a), r * Math.sin(a));
@@ -184,29 +255,31 @@ function involutePts(z, m, phase = 0) {
   return pts;
 }
 function spurGeo({ z, bore, width, x = 0, phase = 0 }) {
-  const s = new THREE.Shape(involutePts(z, MOD, phase)); s.holes.push(circlePath(bore));
+  const s = new THREE.Shape(roundPoly(involutePts(z, MOD, phase), 0.06, 3)); s.holes.push(circlePath(bore));
   return extrudeAxial(s, width, x);
 }
-function circlePath(r) { const p = new THREE.Path(); p.absarc(0, 0, r, 0, Math.PI * 2, false); return p; }
+function circlePts(r, n = 96) {
+  return Array.from({ length: n }, (_, i) => new THREE.Vector2(r * Math.cos((2 * Math.PI * i) / n), r * Math.sin((2 * Math.PI * i) / n)));
+}
+function circlePath(r) { return new THREE.Path(circlePts(r)); }
 function extrudeAxial(shape, width, x = 0) {
-  const g = new THREE.ExtrudeGeometry(shape, { depth: width, bevelEnabled: false, curveSegments: 64 });
-  g.translate(0, 0, -width / 2); g.rotateY(Math.PI / 2); g.translate(x, 0, 0);
-  return g;
+  return extrudeRound(shape, width).rotateY(Math.PI / 2).translate(x, 0, 0);
 }
 function gearGeo({ z, rRoot, rTip, bore, width, x = 0, phase = 0, skip }) {
-  const s = new THREE.Shape(toothPts(rRoot, rTip, z, phase, skip)); s.holes.push(circlePath(bore));
+  const s = new THREE.Shape(roundPoly(toothPts(rRoot, rTip, z, phase, skip), 0.05, 3)); s.holes.push(circlePath(bore));
   return extrudeAxial(s, width, x);
 }
 // Zähne mit Dachschrägen (Sperr-/Kupplungsverzahnung): je Zahn ein radial extrudiertes Fünfeck,
 // Spitze zeigt zur Schiebemuffe (xNear). Alle Zähne werden zu einer Geometrie zusammengefasst.
 function roofTeethGeo({ z, r0, r1, xNear, xFar, phase = 0, w = 0.15, roof = 0.12 }) {
   const dir = Math.sign(xFar - xNear), p = (2 * Math.PI) / z;
-  const sh = new THREE.Shape([
+  const sh = new THREE.Shape(roundPoly([
     new THREE.Vector2(xFar, -w), new THREE.Vector2(xNear + dir * roof, -w), new THREE.Vector2(xNear, 0),
     new THREE.Vector2(xNear + dir * roof, w), new THREE.Vector2(xFar, w),
-  ]);
-  const proto = new THREE.ExtrudeGeometry(sh, { depth: r1 - r0, bevelEnabled: false }).toNonIndexed();
-  proto.rotateX(-Math.PI / 2); proto.translate(0, r0, 0);
+  ], 0.04));
+  // 0,05 länger extrudieren und unten plan abschneiden: Zahnfuß sitzt bündig und scharf auf dem Grundkörper
+  const h = r1 - r0 + 0.05, foot = -h / 2 + 0.05;
+  const proto = extrudeRound(sh, h, 0.04, (x, y, z) => [x, y, Math.max(z, foot)]).rotateX(-Math.PI / 2).translate(0, r1 - h / 2, 0);
   const pos = [], nor = [], m = new THREE.Matrix4();
   for (let i = 0; i < z; i++) {
     const g = proto.clone().applyMatrix4(m.makeRotationX(phase + (i + 0.5) * p - Math.PI / 2));
@@ -218,25 +291,23 @@ function roofTeethGeo({ z, r0, r1, xNear, xFar, phase = 0, w = 0.15, roof = 0.12
   return out;
 }
 function internalGeo({ z, rRoot, rTip, outer, width, x = 0, phase = 0 }) {
-  const s = new THREE.Shape(); s.absarc(0, 0, outer, 0, Math.PI * 2, false);
-  s.holes.push(new THREE.Path(toothPts(rRoot, rTip, z, phase)));
-  return extrudeAxial(s, width, x);
+  const s = new THREE.Shape(circlePts(outer));
+  s.holes.push(new THREE.Path(roundPoly(toothPts(rRoot, rTip, z, phase), 0.05, 3)));
+  const fix = (px, py, pz) => { const r = Math.hypot(px, py), k = r > outer - EDGE - 0.005 ? outer / r : 1; return [px * k, py * k, pz]; };
+  return extrudeRound(s, width, EDGE, fix).rotateY(Math.PI / 2).translate(x, 0, 0);
 }
-// profile: [[r, x], ...] geschlossenes Profil, rotiert um die x-Achse
-function latheGeo(profile, segs = 96, phiStart = 0, phiLen = Math.PI * 2) {
-  let pts = profile.map(([r, x]) => new THREE.Vector2(r, x));
+// profile: [[r, x, Kantenradius?], ...] geschlossenes Profil, rotiert um die x-Achse
+function latheGeo(profile, r = EDGE, segs = 96) {
+  let pts = profile.map(([y, x, e]) => Object.assign(new THREE.Vector2(y, x), { r: e }));
   let area = 0;
   for (let i = 0; i < pts.length; i++) { const a = pts[i], b = pts[(i + 1) % pts.length]; area += a.x * b.y - b.x * a.y; }
   if (area < 0) pts.reverse();
+  pts = roundPoly(pts, r);
   pts.push(pts[0].clone());
-  let g = new THREE.LatheGeometry(pts, segs, phiStart, phiLen);
-  g.rotateZ(-Math.PI / 2);
-  g = g.toNonIndexed(); g.computeVertexNormals();
-  return g;
+  return smoothNormals(new THREE.LatheGeometry(pts, segs).rotateZ(-Math.PI / 2));
 }
-function shaftGeo(r, x0, x1, segs = 48) {
-  const g = new THREE.CylinderGeometry(r, r, x1 - x0, segs); g.rotateZ(Math.PI / 2); g.translate((x0 + x1) / 2, 0, 0);
-  return g;
+function shaftGeo(r, x0, x1, segs = 64) {
+  return latheGeo([[0, x0, 0], [r, x0], [r, x1], [0, x1, 0]], 0.08, segs);
 }
 
 const COLORS = {
@@ -292,31 +363,31 @@ function createGearbox(container, opts = {}) {
   // Antriebswelle + Antriebsrad
   const inp = carrier();
   addMesh(inp.r, shaftGeo(1.0, -13, -6.7), 'antriebswelle');
-  addMesh(inp.r, new THREE.BoxGeometry(2.5, 0.12, 0.3).translate(-11.5, 1.0, 0), 'antriebswelle');
+  addMesh(inp.r, boxGeo(2.5, 0.12, 0.3).translate(-11.5, 1.0, 0), 'antriebswelle');
   const pIn = (2 * Math.PI) / Z.an;
-  addMesh(inp.r, spurGeo({ z: Z.an, bore: 0.99, width: 1.2, x: -7.4, phase: -Math.PI / 2 - 0.5 * pIn }), 'antriebsrad');
+  addMesh(inp.r, spurGeo({ z: Z.an, bore: 1.003, width: 1.2, x: -7.4, phase: -Math.PI / 2 - 0.5 * pIn }), 'antriebsrad');
 
   // Vorgelegewelle
   const cs = carrier(0, -8);
   addMesh(cs.r, shaftGeo(0.9, -9, 6), 'vorgelegewelle');
-  addMesh(cs.r, spurGeo({ z: Z.k, bore: 0.89, width: 1.2, x: -7.4, phase: Math.PI / 2 }), 'konstantrad');
-  addMesh(cs.r, spurGeo({ z: Z.c1, bore: 0.89, width: 1.6, x: -3.5, phase: Math.PI / 2 }), 'festrad1');
-  addMesh(cs.r, spurGeo({ z: Z.c2, bore: 0.89, width: 1.6, x: 3.5, phase: Math.PI / 2 }), 'festrad2');
+  addMesh(cs.r, spurGeo({ z: Z.k, bore: 0.903, width: 1.2, x: -7.4, phase: Math.PI / 2 }), 'konstantrad');
+  addMesh(cs.r, spurGeo({ z: Z.c1, bore: 0.903, width: 1.6, x: -3.5, phase: Math.PI / 2 }), 'festrad1');
+  addMesh(cs.r, spurGeo({ z: Z.c2, bore: 0.903, width: 1.6, x: 3.5, phase: Math.PI / 2 }), 'festrad2');
 
   // Hauptwelle
   const sh = carrier();
   addMesh(sh.r, shaftGeo(1.0, -6.6, 10), 'hauptwelle');
-  addMesh(sh.r, latheGeo([[0.9, 9.4], [2.4, 9.4], [2.4, 10.0], [0.9, 10.0]]), 'hauptwelle');
-  addMesh(sh.r, new THREE.BoxGeometry(2.4, 0.12, 0.3).translate(7.6, 1.0, 0), 'hauptwelle');
+  addMesh(sh.r, latheGeo([[1.003, 9.4, 0], [2.4, 9.4], [2.4, 10.0], [1.003, 10.0]]), 'hauptwelle');
+  addMesh(sh.r, boxGeo(2.4, 0.12, 0.3).translate(7.6, 1.0, 0), 'hauptwelle');
 
   // Losräder mit Kupplungsverzahnung und Reibkonus
   function losrad(side) {
     const s = side === 1 ? -1 : 1, z = side === 1 ? Z.g1 : Z.g2, p = (2 * Math.PI) / z;
     const g = carrier();
     addMesh(g.r, spurGeo({ z, bore: 1.05, width: 1.6, x: s * 3.5, phase: -Math.PI / 2 - 0.5 * p }), 'losrad' + side, side);
-    addMesh(g.r, latheGeo([[1.05, s * 2.1], [2.86, s * 2.1], [2.86, s * 2.7], [1.05, s * 2.7]]), 'kupplungsverzahnung', side);
-    addMesh(g.r, roofTeethGeo({ z: 30, r0: 2.84, r1: 3.2, xNear: s * 2.1, xFar: s * 2.7 }), 'kupplungsverzahnung', side);
-    addMesh(g.r, latheGeo([[1.05, s * 2.1], [2.55, s * 2.1], [2.35, s * 1.3], [1.05, s * 1.3]]), 'reibkonus', side);
+    addMesh(g.r, latheGeo([[1.05, s * 2.1], [2.86, s * 2.1, 0.02], [2.86, s * 2.695, 0.02], [1.05, s * 2.695]]), 'kupplungsverzahnung', side);
+    addMesh(g.r, roofTeethGeo({ z: 30, r0: 2.862, r1: 3.2, xNear: s * 2.1, xFar: s * 2.695 }), 'kupplungsverzahnung', side);
+    addMesh(g.r, latheGeo([[1.05, s * 2.095, 0], [2.54, s * 2.095, 0], [2.34, s * 1.3], [1.05, s * 1.3]]), 'reibkonus', side);
     return g;
   }
   const g1 = losrad(1), g2 = losrad(2);
@@ -325,12 +396,12 @@ function createGearbox(container, opts = {}) {
   function ring(side) {
     const s = side === 1 ? -1 : 1;
     const r = carrier();
-    addMesh(r.r, latheGeo([[2.54, s * 2.0], [2.86, s * 2.0], [2.86, s * 1.72], [2.6, s * 1.6], [2.6, s * 1.25], [2.35, s * 1.25]]), 'synchronring', side);
-    addMesh(r.r, roofTeethGeo({ z: 30, r0: 2.84, r1: 3.2, xNear: s * 1.72, xFar: s * 2.0 }), 'synchronring', side);
+    addMesh(r.r, latheGeo([[2.54, s * 2.0], [2.86, s * 2.0, 0.02], [2.86, s * 1.72, 0.02], [2.6, s * 1.6], [2.6, s * 1.25], [2.35, s * 1.25]]), 'synchronring', side);
+    addMesh(r.r, roofTeethGeo({ z: 30, r0: 2.862, r1: 3.2, xNear: s * 1.72, xFar: s * 2.0 }), 'synchronring', side);
     // Mitnehmernasen: radial am kleinen Ende, greifen in die Aussparungen der Druckstücke
     for (let k = 0; k < 3; k++) {
-      const alpha = (k * 10 + 0.5) * P_SYNC, rr = 2.78;
-      const lug = addMesh(r.r, new THREE.BoxGeometry(0.25, 0.44, 0.32), 'synchronring', side);
+      const alpha = (k * 10 + 0.5) * P_SYNC, rr = 2.801;
+      const lug = addMesh(r.r, boxGeo(0.25, 0.398, 0.32), 'synchronring', side);
       lug.position.set(s * 1.375, rr * Math.sin(alpha), -rr * Math.cos(alpha));
       lug.rotation.x = alpha - Math.PI / 2;
     }
@@ -340,11 +411,11 @@ function createGearbox(container, opts = {}) {
 
   // Synchronkörper mit Druckstücken
   const hub = carrier();
-  addMesh(hub.r, gearGeo({ z: 30, rRoot: 2.85, rTip: 3.2, bore: 1.0, width: 2.4, skip: (i) => i % 10 === 0 }), 'synchronkoerper');
+  addMesh(hub.r, gearGeo({ z: 30, rRoot: 2.85, rTip: 3.2, bore: 1.003, width: 2.4, skip: (i) => i % 10 === 0 }), 'synchronkoerper');
   const struts = [];
   for (let k = 0; k < 3; k++) {
     const alpha = (k * 10 + 0.5) * P_SYNC;
-    const st = addMesh(hub.r, new THREE.BoxGeometry(2.2, 0.26, 0.34), 'druckstueck');
+    const st = addMesh(hub.r, boxGeo(2.2, 0.26, 0.34), 'druckstueck');
     const rr = 2.98;
     st.userData.base = new THREE.Vector3(0, rr * Math.sin(alpha), -rr * Math.cos(alpha));
     st.position.copy(st.userData.base);
@@ -355,14 +426,14 @@ function createGearbox(container, opts = {}) {
   // Schiebemuffe (Innenverzahnung, Schaltnut)
   const slv = carrier();
   const sp = { z: 30, rRoot: 3.25, rTip: 2.9, phase: P_SYNC / 2 };
-  addMesh(slv.r, internalGeo({ ...sp, outer: 3.9, width: 0.9, x: -0.85 }), 'schiebemuffe');
-  addMesh(slv.r, internalGeo({ ...sp, outer: 3.5, width: 0.8, x: 0 }), 'schiebemuffe');
-  addMesh(slv.r, internalGeo({ ...sp, outer: 3.9, width: 0.9, x: 0.85 }), 'schiebemuffe');
+  addMesh(slv.r, internalGeo({ ...sp, outer: 3.46, width: 2.6 }), 'schiebemuffe');
+  addMesh(slv.r, latheGeo([[3.462, -1.3, 0], [3.9, -1.3], [3.9, -0.4], [3.5, -0.4], [3.5, 0.4], [3.9, 0.4], [3.9, 1.3], [3.462, 1.3, 0]], 0.07), 'schiebemuffe');
 
   // Schaltgabel + Schaltstange (dreht nicht)
   const fork = carrier();
-  addMesh(fork.c, latheGeo([[3.55, -0.36], [4.5, -0.36], [4.5, 0.36], [3.55, 0.36]], 48, Math.PI * 1.08, Math.PI * 0.84), 'schaltgabel');
-  addMesh(fork.c, new THREE.BoxGeometry(0.7, 3.4, 0.9).translate(0, 6.0, 0), 'schaltgabel');
+  const arc = (r, a0, a1) => Array.from({ length: 49 }, (_, i) => { const a = Math.PI * (a0 + ((a1 - a0) * i) / 48); return new THREE.Vector2(r * Math.cos(a), r * Math.sin(a)); });
+  addMesh(fork.c, extrudeAxial(new THREE.Shape(roundPoly([...arc(4.5, 0.08, 0.92), ...arc(3.55, 0.92, 0.08)], 0.12)), 0.72), 'schaltgabel');
+  addMesh(fork.c, boxGeo(0.7, 3.4, 0.9).translate(0, 6.0, 0), 'schaltgabel');
   addMesh(fork.c, shaftGeo(0.45, -5, 5, 24).translate(0, 7.9, 0), 'schaltgabel');
 
   // ---------- Beschriftungen ----------
